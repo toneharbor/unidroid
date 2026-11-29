@@ -138,20 +138,23 @@ fn spinning_single_threaded_guest_is_interrupted() -> Result<()> {
 fn cancelling_a_spinning_guest_stops_it() -> Result<()> {
     let library = elf::TestLibrary::new(true, false);
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut emu = Emulator::builder()
+        // Safety net: without it a broken cancel flag would hang the test suite
+        // instead of failing on the "cancelled" assertion below.
+        .instruction_budget(100_000_000)
+        .cancel_flag(cancel.clone())
+        .build()?;
+    let module = emu.load_library(&library.0)?;
+    let answer = emu.find_symbol(module, "answer")?;
+    emu.write_code(answer, &0x1400_0000u32.to_le_bytes())?;
+    // `load_library` runs the module's init array through the same
+    // cancel-aware call path, so arming the timer before setup would
+    // intermittently cancel the loader instead of the spinning guest.
     let flag = cancel.clone();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(50));
         flag.store(true, std::sync::atomic::Ordering::Relaxed);
     });
-    let mut emu = Emulator::builder()
-        // Safety net: without it a broken cancel flag would hang the test suite
-        // instead of failing on the "cancelled" assertion below.
-        .instruction_budget(100_000_000)
-        .cancel_flag(cancel)
-        .build()?;
-    let module = emu.load_library(&library.0)?;
-    let answer = emu.find_symbol(module, "answer")?;
-    emu.write_code(answer, &0x1400_0000u32.to_le_bytes())?;
     let error = emu.call_function(answer, &[]).unwrap_err();
     assert!(error.to_string().contains("cancelled"), "{error}");
     Ok(())

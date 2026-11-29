@@ -1,4 +1,4 @@
-use crate::{Emulator, MMAP_END, MMAP_START, Prot, Region, Result, page_up};
+use crate::{Emulator, MMAP_END, MMAP_START, Prot, Region, Result, page_down, page_up};
 mod files;
 mod output;
 mod procfs;
@@ -10,6 +10,14 @@ fn file_error(error: Box<dyn std::error::Error>) -> Result<u64> {
         Err(error) => Err(error),
     }
 }
+
+/// `PROT_READ | PROT_WRITE | PROT_EXEC`.
+///
+/// Linux derives mapping permissions from these three bits only and ignores
+/// the rest of a guest-supplied `prot` (including `PROT_GROWSDOWN`/`GROWSUP`,
+/// which `mprotect` explicitly clears). Unicorn instead rejects a permission
+/// word with any unknown bit, so the value has to be masked before use.
+const PROT_MASK: u32 = 0b111;
 
 impl Emulator {
     pub(crate) fn syscall(&mut self, guest_nr: u64, mut a: [u64; 6], pc: u64) -> Result<u64> {
@@ -152,7 +160,19 @@ impl Emulator {
                 }
             }
             215 => {
-                if self.unmap(a[0], page_up(a[1])).is_err() {
+                // Linux `do_munmap` rejects an unaligned address or a range
+                // wrapping the address space with EINVAL, then rounds the
+                // length up and treats an empty range as success. Validate
+                // before touching any bookkeeping so a bad request cannot
+                // release tracked regions.
+                let length = page_up(a[1]);
+                if page_down(a[0]) != a[0] || a[0].checked_add(length).is_none() {
+                    return Ok(errno(22));
+                }
+                if length == 0 {
+                    return Ok(0);
+                }
+                if self.unmap_tracked(a[0], length).is_err() {
                     errno(22)
                 } else {
                     0
@@ -163,9 +183,26 @@ impl Emulator {
                 if length == 0 {
                     return Ok(errno(22));
                 }
+                // Linux builds the mapping from `PROT_READ|WRITE|EXEC` only
+                // (`calc_vm_prot_bits`) and ignores every other bit, while
+                // Unicorn rejects a permission word with unknown bits. Masking
+                // keeps `PROT_GROWSDOWN`/`GROWSUP` and stray bits from turning
+                // a valid request into `ENOMEM`.
+                let permissions = Prot(a[2] as u32 & PROT_MASK);
                 let fixed = a[3] & 16 != 0;
+                if fixed && (page_down(a[0]) != a[0] || a[0].checked_add(length).is_none()) {
+                    return Ok(errno(22));
+                }
                 let address = if fixed {
-                    if self.unmap(a[0], length).is_err() {
+                    // `MAP_FIXED` replaces the requested range, but heap, `brk`,
+                    // stack and trampoline pages are not replaceable. Reject the
+                    // whole request before releasing anything: otherwise the
+                    // tracked part is unmapped, `mem_map` fails on the remaining
+                    // pages and the guest loses memory that is still recorded.
+                    if self.has_untracked_mapping(a[0], a[0] + length)? {
+                        return Ok(errno(12));
+                    }
+                    if self.unmap_tracked(a[0], length).is_err() {
                         return Ok(errno(22));
                     }
                     a[0]
@@ -177,7 +214,7 @@ impl Emulator {
                 };
                 if self
                     .cpu_mut()?
-                    .mem_map(address, length, Prot(a[2] as u32))
+                    .mem_map(address, length, permissions)
                     .is_err()
                 {
                     return Ok(errno(12));
@@ -204,7 +241,25 @@ impl Emulator {
                 address
             }
             226 => {
-                self.protect(a[0], a[1], Prot(a[2] as u32))?;
+                // `mprotect` takes guest-controlled arguments. Linux strips
+                // `PROT_GROWSDOWN`/`GROWSUP` and ignores other unknown bits
+                // before using the value; Unicorn rejects a permission word
+                // carrying them. It also rejects an unaligned address or a
+                // range wrapping the address space with EINVAL, treats a zero
+                // length as a successful no-op, and reports unmapped pages as
+                // ENOMEM. Leaking the Unicorn error here would abort the whole
+                // emulation instead of returning.
+                let length = page_up(a[1]);
+                if page_down(a[0]) != a[0] || a[0].checked_add(length).is_none() {
+                    return Ok(errno(22));
+                }
+                if length == 0 {
+                    return Ok(0);
+                }
+                let permissions = Prot(a[2] as u32 & PROT_MASK);
+                if self.protect(a[0], length, permissions).is_err() {
+                    return Ok(errno(12));
+                }
                 0
             }
             29 => self.ioctl(a[0], a[1], a[2]),
@@ -236,18 +291,23 @@ impl Emulator {
                 return Some(cursor);
             }
             cursor = cursor.max(end);
-            if cursor + length > MMAP_END {
+            if cursor.checked_add(length).is_none_or(|end| end > MMAP_END) {
                 return None;
             }
         }
-        (cursor + length <= MMAP_END).then_some(cursor)
+        (cursor.checked_add(length)? <= MMAP_END).then_some(cursor)
     }
 
+    /// Unmap a range whatever its origin.
+    ///
+    /// Reserved for emulator-internal callers (`brk` shrink and checkpoint
+    /// rewind), which know the pages belong to them. Guest-initiated syscalls
+    /// must use [`Self::unmap_tracked`] instead.
     pub(super) fn unmap(&mut self, start: u64, size: u64) -> Result<()> {
-        let end = start + size;
+        let end = start.saturating_add(size);
         for region in self.cpu()?.mem_regions()? {
             let lo = start.max(region.begin);
-            let hi = end.min(region.end + 1);
+            let hi = end.min(region.end.saturating_add(1));
             if lo < hi {
                 self.cpu_mut()?.mem_unmap(lo, hi - lo)?;
             }
@@ -264,6 +324,105 @@ impl Emulator {
         }
         self.regions = keep;
         Ok(())
+    }
+
+    /// Unmap guest memory the emulator does not track.
+    ///
+    /// Only ranges recorded in `regions` (module segments and guest `mmap`s)
+    /// are released. The host heap at `HOST_MALLOC_START`, the guest `brk`
+    /// area and the guest stack are mapped outside that bookkeeping, so
+    /// unmapping them would leave `heap`/`heap_end`/`brk`/`free_blocks`/
+    /// `allocations` pointing at pages Unicorn no longer has mapped. A later
+    /// `malloc` would then hand out an unmapped address and the guest would
+    /// fault with `UC_ERR_READ_UNMAPPED`. Requests for those ranges are
+    /// ignored, matching the common case of a guest allocator releasing memory
+    /// it mapped itself; a `Warning` event is emitted so the case stays visible.
+    pub(super) fn unmap_tracked(&mut self, start: u64, size: u64) -> Result<()> {
+        // Fail before `regions` is taken: `cpu_mut` below can only fail on a
+        // missing handle, and dropping the bookkeeping would be worse than
+        // the syscall error.
+        self.cpu()?;
+        let end = start.saturating_add(size);
+        let mut keep = Vec::new();
+        let mut failure = None;
+        let mut released = 0u64;
+        for region in std::mem::take(&mut self.regions) {
+            let lo = start.max(region.start);
+            let hi = end.min(region.end);
+            if lo >= hi {
+                keep.push(region);
+                continue;
+            }
+            match self.cpu_mut()?.mem_unmap(lo, hi - lo) {
+                Ok(()) => {
+                    released = released.saturating_add(hi - lo);
+                    let (left, right) = region.split_around(lo, hi);
+                    keep.extend(left);
+                    keep.extend(right);
+                }
+                Err(error) => {
+                    // Unicorn validates the whole range before unmapping, so a
+                    // failure leaves the pages mapped: keep the region tracked.
+                    failure.get_or_insert(error);
+                    keep.push(region);
+                }
+            }
+        }
+        self.regions = keep;
+        if let Some(error) = failure {
+            return Err(error.into());
+        }
+        if released < size && self.has_mapped_overlap(start, end)? {
+            self.events.borrow_mut().emit(crate::Event::Warning {
+                message: format!(
+                    "ignoring unmap of 0x{start:x}..0x{end:x}: pages are emulator-managed (heap, brk, stack or trampoline)"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn has_mapped_overlap(&self, start: u64, end: u64) -> Result<bool> {
+        if start >= end {
+            return Ok(false);
+        }
+        for region in self.cpu()?.mem_regions()? {
+            if start < region.end.saturating_add(1) && region.begin < end {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether `start..end` contains a page Unicorn maps but `regions` does not
+    /// record, i.e. emulator-managed memory (heap, `brk`, stack, trampoline).
+    ///
+    /// `MAP_FIXED` replaces the whole requested range, but those pages belong
+    /// to the emulator and `unmap_tracked` deliberately leaves them alone, so
+    /// the following `mem_map` would fail with the range half-released. Check
+    /// first so the syscall is all-or-nothing.
+    fn has_untracked_mapping(&self, start: u64, end: u64) -> Result<bool> {
+        if start >= end {
+            return Ok(false);
+        }
+        let mut tracked: Vec<(u64, u64)> = self
+            .regions
+            .iter()
+            .filter_map(|region| {
+                let lo = start.max(region.start);
+                let hi = end.min(region.end);
+                (lo < hi).then_some((lo, hi))
+            })
+            .collect();
+        tracked.sort_unstable_by_key(|(lo, _)| *lo);
+        let mut cursor = start;
+        for (lo, hi) in tracked {
+            if lo > cursor && self.has_mapped_overlap(cursor, lo)? {
+                return Ok(true);
+            }
+            cursor = cursor.max(hi);
+        }
+        Ok(cursor < end && self.has_mapped_overlap(cursor, end)?)
     }
 }
 #[cfg(test)]

@@ -227,6 +227,136 @@ fn brk_can_shrink_and_anonymous_mappings_start_zeroed() -> Result<()> {
 }
 
 #[test]
+fn oversized_memory_syscalls_fail_without_wrapping() -> Result<()> {
+    let mut emu = Emulator::builder().build()?;
+    emu.setup_cpu(Architecture::Arm64)?;
+    // A guest-supplied length near `u64::MAX` used to wrap inside `page_up`
+    // (panic in debug, silently wrong range in release).
+    assert_eq!(
+        emu.syscall(215, [0x50000000, u64::MAX, 0, 0, 0, 0], 0)?,
+        (-22i64) as u64
+    );
+    // The raw length fits but the page-aligned length wraps, so the emulator
+    // rejects it the same way it rejects any overflowing range.
+    assert_eq!(
+        emu.syscall(215, [0x50000000, u64::MAX - 0x50000000, 0, 0, 0, 0], 0)?,
+        (-22i64) as u64
+    );
+    // `munmap` and `mprotect` treat an empty range as a successful no-op,
+    // matching the kernel's `if (end == start) return 0;`.
+    assert_eq!(emu.syscall(215, [0x50000000, 0, 0, 0, 0, 0], 0)?, 0);
+    assert_eq!(
+        emu.syscall(222, [0, u64::MAX, 3, 0x22, u64::MAX, 0], 0)?,
+        (-12i64) as u64
+    );
+    assert_eq!(
+        emu.syscall(214, [u64::MAX, 0, 0, 0, 0, 0], 0)?,
+        (-12i64) as u64
+    );
+    assert_eq!(emu.syscall(214, [0; 6], 0)?, crate::BRK_START);
+    // `mprotect` reports these as errno instead of aborting the emulation.
+    assert_eq!(
+        emu.syscall(226, [0x50000123, 4096, 3, 0, 0, 0], 0)?,
+        (-22i64) as u64
+    );
+    assert_eq!(
+        emu.syscall(226, [0x50000000, u64::MAX, 3, 0, 0, 0], 0)?,
+        (-22i64) as u64
+    );
+    assert_eq!(emu.syscall(226, [0x50000000, 0, 3, 0, 0, 0], 0)?, 0);
+    assert_eq!(
+        emu.syscall(226, [0x50000000, 4096, 3, 0, 0, 0], 0)?,
+        (-12i64) as u64
+    );
+    Ok(())
+}
+
+#[test]
+fn munmap_never_releases_emulator_managed_memory() -> Result<()> {
+    let mut emu = Emulator::builder().build()?;
+    emu.setup_cpu(Architecture::Arm64)?;
+    emu.malloc(16)?;
+    // A second allocation lands at 0x40000010: page-aligned requests reach the
+    // heap's first page, unaligned ones exercise the `EINVAL` path.
+    let inner = emu.malloc(16)?;
+    let page = crate::page_down(inner);
+    assert_ne!(page, inner);
+    // A guest allocator may only release mappings it created itself. Releasing
+    // the host heap would desync `heap`/`heap_end`/`free_blocks` and hand out
+    // unmapped pages on the next allocation (UC_ERR_READ_UNMAPPED).
+    assert_eq!(emu.syscall(215, [page, 4096, 0, 0, 0, 0], 0)?, 0);
+    assert_eq!(
+        emu.syscall(215, [inner, 4096, 0, 0, 0, 0], 0)?,
+        (-22i64) as u64
+    );
+    // `MAP_FIXED` over the heap must fail with `ENOMEM` instead of unmapping it.
+    assert_eq!(
+        emu.syscall(222, [page, 4096, 3, 0x32, u64::MAX, 0], 0)?,
+        (-12i64) as u64
+    );
+    let next = emu.malloc(16)?;
+    emu.write_bytes(next, &[7])?;
+    assert_eq!(emu.read_bytes(next, 1)?, [7]);
+    assert_eq!(emu.read_bytes(inner, 1)?, [0]);
+    let initial = emu.syscall(214, [0; 6], 0)?;
+    emu.syscall(214, [initial + 8192, 0, 0, 0, 0, 0], 0)?;
+    emu.write_bytes(initial + 4096, &[9])?;
+    assert_eq!(emu.syscall(215, [initial, 4096, 0, 0, 0, 0], 0)?, 0);
+    assert_eq!(emu.read_bytes(initial + 4096, 1)?, [9]);
+    Ok(())
+}
+
+#[test]
+fn map_fixed_rejects_a_range_spanning_emulator_memory_atomically() -> Result<()> {
+    let mut emu = Emulator::builder().build()?;
+    emu.setup_cpu(Architecture::Arm64)?;
+    let heap = crate::page_down(emu.malloc(16)?);
+    // Grow the heap so the next page is mapped too.
+    emu.malloc(4096)?;
+    // Pretend a guest mapping covers the second heap page. `MAP_FIXED` then
+    // spans one tracked page and one emulator-managed page: releasing the
+    // tracked half first and failing on the heap half would leave the guest
+    // with an unmapped page that is still recorded.
+    emu.regions.push(crate::Region {
+        start: heap + 4096,
+        end: heap + 8192,
+        shared: None,
+    });
+    assert_eq!(
+        emu.syscall(222, [heap, 8192, 3, 0x32, u64::MAX, 0], 0)?,
+        (-12i64) as u64
+    );
+    // The tracked record and both heap pages survived the rejected request.
+    assert!(emu.regions.iter().any(|region| region.start == heap + 4096));
+    emu.write_bytes(heap, &[1])?;
+    emu.write_bytes(heap + 4096, &[2])?;
+    assert_eq!(emu.read_bytes(heap + 4096, 1)?, [2]);
+    Ok(())
+}
+
+#[test]
+fn memory_syscalls_ignore_unknown_permission_bits() -> Result<()> {
+    let mut emu = Emulator::builder().build()?;
+    emu.setup_cpu(Architecture::Arm64)?;
+    // Linux derives permissions from `PROT_READ|WRITE|EXEC` only, so
+    // `PROT_GROWSDOWN` and stray bits must not make the calls fail; Unicorn
+    // rejects a permission word carrying them.
+    let mapped = emu.syscall(222, [0, 4096, 0x0100_0003, 0x22, u64::MAX, 0], 0)?;
+    assert_eq!(mapped, crate::MMAP_START);
+    assert_eq!(
+        emu.syscall(226, [mapped, 4096, 0x0200_0001, 0, 0, 0], 0)?,
+        0
+    );
+    emu.write_bytes(mapped, &[5])?;
+    assert_eq!(
+        emu.syscall(226, [mapped, 4096, 0x8000_0003, 0, 0, 0], 0)?,
+        0
+    );
+    assert_eq!(emu.read_bytes(mapped, 1)?, [5]);
+    Ok(())
+}
+
+#[test]
 fn rootfs_writes_are_private_and_fstat_uses_the_android_layout() -> Result<()> {
     fn call(emu: &mut Emulator, libc: crate::Module, name: &str, args: &[u64]) -> Result<u64> {
         let function = emu.find_symbol(libc, name)?;

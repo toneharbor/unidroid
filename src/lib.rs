@@ -66,7 +66,7 @@ const STACK_SIZE: u64 = 0x200000;
 const INITIAL_SP: u64 = STACK + STACK_SIZE - 0x10000;
 const BRK_START: u64 = 0x60000000;
 pub(crate) fn page_up(n: u64) -> u64 {
-    (n + PAGE - 1) & !(PAGE - 1)
+    n.saturating_add(PAGE - 1) & !(PAGE - 1)
 }
 pub(crate) fn page_down(n: u64) -> u64 {
     n & !(PAGE - 1)

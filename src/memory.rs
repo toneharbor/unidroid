@@ -65,14 +65,17 @@ impl Emulator {
             address
         } else {
             let address = self.heap;
-            self.heap = self.heap.checked_add(size).ok_or(uc_error::NOMEM)?;
-            if self.heap > self.heap_end {
-                let end = page_up(self.heap);
+            // Commit the bump only after the page range is mapped, so a failed
+            // mem_map cannot leave `heap` past `heap_end` on unmapped memory.
+            let heap = self.heap.checked_add(size).ok_or(uc_error::NOMEM)?;
+            if heap > self.heap_end {
+                let end = page_up(heap);
                 let start = self.heap_end;
                 self.cpu_mut()?
                     .mem_map(start, end - start, Prot::READ | Prot::WRITE)?;
                 self.heap_end = end;
             }
+            self.heap = heap;
             self.heap_high_water = self.heap_high_water.max(self.heap);
             address
         };
@@ -198,32 +201,54 @@ impl Emulator {
         }
     }
     pub(super) fn protect(&mut self, start: u64, size: u64, permissions: Prot) -> Result<()> {
-        let end = start + page_up(size);
+        let end = start.saturating_add(page_up(size));
         let mut regions = Vec::new();
+        let mut failure = None;
         for region in std::mem::take(&mut self.regions) {
             let lo = start.max(region.start);
             let hi = end.min(region.end);
             if lo < hi && region.shared.is_some() && permissions.0 & Prot::WRITE.0 != 0 {
-                let bytes = self.read_bytes(lo, (hi - lo) as usize)?;
-                self.cpu_mut()?.mem_unmap(lo, hi - lo)?;
-                self.cpu_mut()?.mem_map(lo, hi - lo, permissions)?;
-                self.write_bytes(lo, &bytes)?;
-                let (left, right) = region.split_around(lo, hi);
-                regions.extend(left);
-                regions.push(Region {
-                    start: lo,
-                    end: hi,
-                    shared: None,
-                });
-                regions.extend(right);
+                // A shared mapping loses its host backing once written, so its
+                // pages are copied into a private mapping first. Any failure
+                // must not abort the loop: `regions` is already taken and
+                // dropping it would leave every later `write_bytes`/`munmap`
+                // unable to find the shared segments.
+                let outcome = self
+                    .read_bytes(lo, (hi - lo) as usize)
+                    .and_then(|bytes| self.copy_private(lo, hi, permissions, &bytes));
+                match outcome {
+                    Ok(()) => {
+                        let (left, right) = region.split_around(lo, hi);
+                        regions.extend(left);
+                        regions.push(Region {
+                            start: lo,
+                            end: hi,
+                            shared: None,
+                        });
+                        regions.extend(right);
+                    }
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                        regions.push(region);
+                    }
+                }
             } else {
                 regions.push(region);
             }
         }
         self.regions = regions;
+        if let Some(error) = failure {
+            return Err(error);
+        }
         self.cpu_mut()?
             .mem_protect(start, end - start, permissions)?;
         Ok(())
+    }
+
+    fn copy_private(&mut self, lo: u64, hi: u64, permissions: Prot, bytes: &[u8]) -> Result<()> {
+        self.cpu_mut()?.mem_unmap(lo, hi - lo)?;
+        self.cpu_mut()?.mem_map(lo, hi - lo, permissions)?;
+        self.write_bytes(lo, bytes)
     }
 }
 
@@ -355,6 +380,64 @@ mod tests {
             let error = emu.cstring(missing + PAGE - 3).unwrap_err().to_string();
             assert_eq!(error, "Invalid memory read (UC_ERR_READ_UNMAPPED)");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn protect_failure_keeps_shared_regions_tracked() -> Result<()> {
+        let mut emu = Emulator::builder().build()?;
+        let module = emu.load_library("rootfs/lib64/libc.so")?;
+        let image = emu.modules[module.0].image.clone();
+        let address = 0x3100_0000;
+        unsafe {
+            emu.cpu_mut()?.mem_map_ptr(
+                address,
+                PAGE,
+                Prot::READ | Prot::EXEC,
+                image.bytes.as_ptr().cast_mut().cast(),
+            )?;
+        }
+        // The record spans two pages while only the first is mapped, so the
+        // copy-out read fails halfway.
+        emu.regions.push(Region {
+            start: address,
+            end: address + 2 * PAGE,
+            shared: Some(SharedMapping {
+                image: image.clone(),
+                start: address,
+                file_offset: 0,
+            }),
+        });
+        // `regions` is taken before the loop, so a failure there must not drop
+        // the bookkeeping: every later `write_bytes`/`munmap` needs it.
+        assert!(
+            emu.protect(address, 2 * PAGE, Prot::READ | Prot::WRITE)
+                .is_err()
+        );
+        let tracked = |emu: &Emulator| {
+            emu.regions
+                .iter()
+                .find(|region| region.start == address)
+                .cloned()
+                .unwrap()
+        };
+        let region = tracked(&emu);
+        assert_eq!((region.start, region.end), (address, address + 2 * PAGE));
+        assert!(region.shared.is_some());
+        // The surviving record is still usable: map the second page and the
+        // same protect privatizes both.
+        unsafe {
+            emu.cpu_mut()?.mem_map_ptr(
+                address + PAGE,
+                PAGE,
+                Prot::READ | Prot::EXEC,
+                image.bytes.as_ptr().cast_mut().cast(),
+            )?;
+        }
+        emu.protect(address, 2 * PAGE, Prot::READ | Prot::WRITE)?;
+        let region = tracked(&emu);
+        assert_eq!((region.start, region.end), (address, address + 2 * PAGE));
+        assert!(region.shared.is_none());
         Ok(())
     }
 }
