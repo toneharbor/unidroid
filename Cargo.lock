@@ -703,7 +703,7 @@ dependencies = [
 
 [[package]]
 name = "unidroid"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "base64",
  "capstone",

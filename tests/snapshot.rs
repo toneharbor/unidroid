@@ -198,14 +198,18 @@ fn snapshots_read_protected_memory_and_diff_across_live_region_splits() -> Resul
         let mprotect = emu.find_symbol(libc, "mprotect")?;
         let munmap = emu.find_symbol(libc, "munmap")?;
         let syscall = emu.find_symbol(libc, "syscall")?;
-        assert_eq!(emu.call_function(syscall, &[brk, 0x60001000])?, 0x60001000);
+        let heap_start = emu.call_function(syscall, &[brk, 0])?;
+        assert_eq!(
+            emu.call_function(syscall, &[brk, heap_start + 0x1000])?,
+            heap_start + 0x1000
+        );
         assert!(
-            emu.maps()?
-                .iter()
-                .any(|m| m.name == "[heap]" && m.start == 0x60000000 && m.end == 0x60001000)
+            emu.maps()?.iter().any(|m| m.name == "[heap]"
+                && m.start == heap_start
+                && m.end == heap_start + 0x1000)
         );
         let address = emu.call_function(mmap, &[0, 0x3000, 7, 0x22, u64::MAX, 0])?;
-        assert!((0x50000000..0x60000000).contains(&address));
+        assert!(address < heap_start);
         let mapping = emu
             .maps()?
             .into_iter()
@@ -264,10 +268,8 @@ fn maps_name_live_regions_with_exclusive_ends() -> Result<()> {
         assert!(maps.windows(2).all(|m| m[0].end <= m[1].start));
         assert!(maps.iter().any(|m| m.name == "libc.so" && m.perms == "r-x"));
         let stack = maps.iter().find(|m| m.name == "[stack]").unwrap();
-        assert_eq!(
-            (stack.start, stack.end, stack.perms.as_str()),
-            (0x70000000, 0x70200000, "rw-")
-        );
+        assert_eq!(stack.end - stack.start, 0x200000);
+        assert_eq!(stack.perms, "rw-");
         assert!(
             maps.iter()
                 .any(|m| m.name == "[trampoline]" && m.start == 0x10000)

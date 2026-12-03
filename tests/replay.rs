@@ -4,6 +4,8 @@ use std::{
     process::{Command, Stdio},
 };
 
+const SCRATCH: u64 = 0xD000_1000;
+
 #[test]
 fn recording_header_uses_effective_builder_clock_and_seed() -> unidroid::Result<()> {
     use base64::{Engine, prelude::BASE64_STANDARD};
@@ -27,10 +29,10 @@ fn recording_header_uses_effective_builder_clock_and_seed() -> unidroid::Result<
                 let commands = [
                     json!({"cmd":"load", "path":if arm64 { "rootfs/lib64/libc.so" } else { "rootfs/lib/libc.so" }}),
                     json!({"cmd":"write", "address":"131328", "base64":BASE64_STANDARD.encode(words.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>())}),
-                    json!({"cmd":"write", "address":"1879052288", "base64":BASE64_STANDARD.encode(b"/lib/libc.so\0")}),
+                    json!({"cmd":"write", "address":SCRATCH.to_string(), "base64":BASE64_STANDARD.encode(b"/lib/libc.so\0")}),
                     json!({"cmd":"set_register", "name":if arm64 { "x8" } else { "r7" }, "value":if arm64 { "79" } else { "327" }}),
-                    json!({"cmd":"call_function", "address":"131328", "args":["0", "1879052288", "1879052544", "0"]}),
-                    json!({"cmd":"read", "address":"1879052544", "size":if arm64 {128} else {104}}),
+                    json!({"cmd":"call_function", "address":"131328", "args":["0", SCRATCH.to_string(), (SCRATCH + 0x100).to_string(), "0"]}),
+                    json!({"cmd":"read", "address":(SCRATCH + 0x100).to_string(), "size":if arm64 {128} else {104}}),
                 ];
                 let input: String = commands.iter().map(|c| format!("{c}\n")).collect();
                 let mut builder = Emulator::builder().fixed_clock(123);
@@ -113,11 +115,11 @@ fn recording_preserves_effective_thread_setting_and_replays_worker_behavior() ->
                 json!({"cmd":"load", "path":if arm64 { "rootfs/lib64/libc.so" } else { "rootfs/lib/libc.so" }}),
                 json!({"cmd":"write", "address":"131328", "base64":BASE64_STANDARD.encode(clone.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>())}),
                 json!({"cmd":"write", "address":"131584", "base64":BASE64_STANDARD.encode(yield_thread.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>())}),
-                json!({"cmd":"write", "address":"1879052288", "base64":"AAAAAA=="}),
-                json!({"cmd":"call_function", "address":"131328", "args":["65792", "1879052288", "0", "0", "0"]}),
-                json!({"cmd":"read", "address":"1879052288", "size":4}),
+                json!({"cmd":"write", "address":SCRATCH.to_string(), "base64":"AAAAAA=="}),
+                json!({"cmd":"call_function", "address":"131328", "args":["65792", SCRATCH.to_string(), "0", "0", "0"]}),
+                json!({"cmd":"read", "address":SCRATCH.to_string(), "size":4}),
                 json!({"cmd":"call_function", "address":"131584", "args":[]}),
-                json!({"cmd":"read", "address":"1879052288", "size":4}),
+                json!({"cmd":"read", "address":SCRATCH.to_string(), "size":4}),
             ];
             let input: String = commands
                 .iter()

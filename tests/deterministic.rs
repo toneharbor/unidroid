@@ -276,7 +276,7 @@ fn cli_options_record_fixed_values_and_replay_getrandom_in_both_modes() -> Resul
                 "unidroid-deterministic-{}-{arm64}-{fixed}.jsonl",
                 std::process::id()
             ));
-            let out = 0x70001000u64;
+            let out = 0xD000_1000u64;
             let name = out + 256;
             let width = if arm64 { 8 } else { 4 };
             let mut commands = vec![

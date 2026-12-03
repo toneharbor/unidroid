@@ -60,11 +60,11 @@ const TRAMPOLINE_STUBS: usize = 8192;
 const RETURN: u64 = TRAMPOLINE + TRAMPOLINE_SIZE;
 const HOST_MALLOC_START: u64 = 0x40000000;
 pub(crate) const MMAP_START: u64 = 0x50000000;
-pub(crate) const MMAP_END: u64 = 0x60000000;
-const STACK: u64 = 0x70000000;
+pub(crate) const MMAP_END: u64 = 0xA0000000;
+const STACK: u64 = 0xD0000000;
 const STACK_SIZE: u64 = 0x200000;
 const INITIAL_SP: u64 = STACK + STACK_SIZE - 0x10000;
-const BRK_START: u64 = 0x60000000;
+const BRK_START: u64 = 0xA0000000;
 pub(crate) fn page_up(n: u64) -> u64 {
     n.saturating_add(PAGE - 1) & !(PAGE - 1)
 }

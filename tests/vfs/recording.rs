@@ -25,7 +25,7 @@ fn file_stat_times_record_and_replay_without_a_fixed_clock() -> Result<()> {
             } else {
                 [0xef000000, 0xe12fff1e]
             };
-            let path = 0x70001000u64;
+            let path = 0xD000_1000u64;
             let generated = path + 64;
             let buffer = path + 256;
             let mut commands = vec![

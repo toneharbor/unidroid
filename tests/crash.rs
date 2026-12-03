@@ -41,14 +41,20 @@ fn crash_stack_stops_at_the_first_unreadable_word() -> Result<()> {
         let mut emu = Emulator::builder().build()?;
         emu.load_library(format!("rootfs/{dir}/libc.so"))?;
         emu.write_bytes(0x20100, &fault.to_le_bytes())?;
-        let sp = 0x701ffff0;
+        let stack_end = emu
+            .maps()?
+            .into_iter()
+            .find(|mapping| mapping.name == "[stack]")
+            .unwrap()
+            .end;
+        let sp = stack_end - 0x10;
         emu.set_register("sp", sp)?;
         emu.write_bytes(sp, &[0x12; 16])?;
         let error = emu.call_function(0x20100, &[0x18]).unwrap_err();
         let crash = error.downcast_ref::<Crash>().unwrap();
         assert_eq!(crash.stack.len(), 16 / width);
         assert_eq!(crash.stack[0].0, sp);
-        assert_eq!(crash.stack.last().unwrap().0, 0x70200000 - width as u64);
+        assert_eq!(crash.stack.last().unwrap().0, stack_end - width as u64);
         emu.set_register("sp", 0x80000000)?;
         let error = emu.call_function(0x20100, &[0x18]).unwrap_err();
         assert!(error.downcast_ref::<Crash>().unwrap().stack.is_empty());

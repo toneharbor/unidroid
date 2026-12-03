@@ -128,6 +128,7 @@ pub(super) fn random_spec(arm64: bool) -> Value {
         [0xef000000, 0xe12fff1e]
     };
     let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let scratch = 0xD000_1000u64;
     json!({
         "setup":[
             {"cmd":"load", "path":libc(arm64)},
@@ -136,10 +137,10 @@ pub(super) fn random_spec(arm64: bool) -> Value {
         "commands":[
             {"cmd":"new_string", "value":"a"},
             {"cmd":"set_register", "name":if arm64 {"x8"} else {"r7"}, "value":if arm64 {"113"} else {"263"}},
-            {"cmd":"call_function", "address":"131328", "args":["0", "1879052288"]},
+            {"cmd":"call_function", "address":"131328", "args":["0", scratch.to_string()]},
             {"cmd":"set_register", "name":if arm64 {"x8"} else {"r7"}, "value":if arm64 {"278"} else {"384"}},
-            {"cmd":"call_function", "address":"131328", "args":["1879052304", "32", "0"]},
-            {"cmd":"read", "address":"1879052288", "size":48}
+            {"cmd":"call_function", "address":"131328", "args":[(scratch + 16).to_string(), "32", "0"]},
+            {"cmd":"read", "address":scratch.to_string(), "size":48}
         ],
         "fields":[{"name":"unused", "command":0, "offset":0, "length":1}]
     })
